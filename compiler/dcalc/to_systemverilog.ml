@@ -25,6 +25,9 @@ type layout =
   | Bit
   | Signed of int
   | Rational of int * int
+  | Date
+  | Duration
+  | Position
   | Product of layout list
   | Array of int * layout
   | Sum of layout list
@@ -34,6 +37,11 @@ let reject ~pos fmt = Message.error ~pos ("SystemVerilog: " ^^ fmt)
 let max_width = 0x7fff_ffff
 let numeric_port_bits = 128
 let decimal_port = Rational (numeric_port_bits, numeric_port_bits)
+let date_bits = 64
+
+(* Dates_calc stores period components as OCaml ints, and several runtime
+   helpers convert Catala integers with Z.to_int. *)
+let ocaml_int_bits = 63
 
 let checked_width pos n =
   if n < 1 || n > max_width then
@@ -43,9 +51,11 @@ let checked_width pos n =
 let tag_width cases = max 1 (Z.numbits (Z.of_int (List.length cases - 1)))
 
 let rec width pos = function
-  | No_payload | Bit -> 1
+  | No_payload | Bit | Position -> 1
   | Signed bits -> checked_width pos bits
   | Rational (num, den) -> checked_width pos (num + den)
+  | Date -> date_bits
+  | Duration -> 3 * ocaml_int_bits
   | Product fields -> max 1 (fields_width pos fields)
   | Array (length, element) ->
     let bits = width pos element in
@@ -64,6 +74,9 @@ let rec merge pos a b =
   match a, b with
   | No_payload, shape | shape, No_payload -> shape
   | Bit, Bit -> Bit
+  | Date, Date -> Date
+  | Duration, Duration -> Duration
+  | Position, Position -> Position
   | Signed a, Signed b -> Signed (max a b)
   | Rational (an, ad), Rational (bn, bd) -> Rational (max an bn, max ad bd)
   | Product a, Product b -> Product (List.map2 (merge pos) a b)
@@ -94,6 +107,9 @@ let rec layout_of_type ~port ctx ((ty, pos) as typ) =
   | TLit (TInt | TMoney) ->
     if port then Signed numeric_port_bits else No_payload
   | TLit TRat -> if port then decimal_port else Rational (1, 1)
+  | TLit TDate -> Date
+  | TLit TDuration -> Duration
+  | TLit TPos when not port -> Position
   | TTuple tys -> Product (List.map layout tys)
   | TStruct name ->
     Product (List.map (fun (_, ty) -> layout ty) (fields ctx name))
@@ -108,6 +124,7 @@ let rec layout_of_type ~port ctx ((ty, pos) as typ) =
 
 let rec check_output_layout ctx (ty, pos) layout =
   match ty, layout with
+  | TLit TPos, _ -> reject ~pos "source positions cannot be emitted as values"
   | TArray _, No_payload ->
     reject ~pos "the length of an array output must be statically known"
   | TArray elt, Array (length, layout) when length > 0 ->
@@ -175,6 +192,7 @@ type circuit = {
   mutable wires : (signal * string) list;
   mutable next_wire : int;
   mutable gcd_widths : int list;
+  mutable uses_calendar : bool;
 }
 
 let wire circuit bits rhs =
@@ -304,20 +322,57 @@ let resolve_default circuit pos exceptions baseline =
 
 type expr = typed Ast.expr
 
+type intrinsic =
+  | Of_ymd
+  | To_ymd
+  | Last_day
+  | Add_rounded of date_rounding
+  | Nth_element
+
 type binding =
   | Value of value
   | Function of (expr, binding) Var.Map.t * (expr, expr) mbinder
+  | Intrinsic of intrinsic
 
 let find env pos var =
   match Var.Map.find_opt var env with
   | Some binding -> binding
   | None -> reject ~pos "a call or reference could not be resolved statically"
 
-let rec bind_function env (e : expr) =
+let standard_library_intrinsic ctx = function
+  | External_value name ->
+    Option.bind
+      (Uid.Path.last_member (TopdefName.path name))
+      (fun modul ->
+        let intrinsic =
+          match ModuleName.to_string modul, TopdefName.base name with
+          | "Date_internal", "of_ymd" -> Some Of_ymd
+          | "Date_internal", "to_ymd" -> Some To_ymd
+          | "Date_internal", "last_day_of_month" -> Some Last_day
+          | "Date_internal", "add_rounded_up" -> Some (Add_rounded RoundUp)
+          | "Date_internal", "add_rounded_down" -> Some (Add_rounded RoundDown)
+          | "List_internal", "nth_element" -> Some Nth_element
+          | _ -> None
+        in
+        match intrinsic with
+        | Some _
+          when Program.modules_to_list ctx.ctx_modules
+               |> List.exists (fun (m, id) ->
+                   ModuleName.equal m modul && id.is_stdlib) ->
+          intrinsic
+        | _ -> None)
+  | External_scope _ -> None
+
+let rec bind_function ctx env (e : expr) =
   match Mark.remove e with
   | EAbs { binder; _ } -> Function (env, binder)
   | EVar var -> find env (Expr.pos e) var
-  | EAppOp { op = Tag _, _; args = [e]; _ } -> bind_function env e
+  | EAppOp { op = Tag _, _; args = [e]; _ } -> bind_function ctx env e
+  | EExternal { name = name, pos } ->
+    begin match standard_library_intrinsic ctx name with
+    | Some intrinsic -> Intrinsic intrinsic
+    | None -> reject ~pos "expected a statically resolved local function"
+    end
   | _ ->
     reject ~pos:(Expr.pos e) "expected a statically resolved local function"
 
@@ -403,6 +458,12 @@ let negate circuit pos num =
 
 let is_zero data = Printf.sprintf "(%s == '0)" (show data)
 
+let signed_overflow bits data =
+  if data.bits <= bits then zero
+  else
+    Printf.sprintf "(%s != %s)" (show data)
+      (signed data.bits (show (slice data 0 bits)))
+
 let divide_unsigned circuit bits dividend divisor =
   let operand_bits = max dividend.bits divisor.bits in
   let rhs =
@@ -456,6 +517,142 @@ let round_ratio circuit pos ~nearest ratio =
   let quotient = divide_unsigned circuit ratio.num.bits num den in
   change_sign circuit ratio.num.bits (negative ratio.num) quotient
 
+let duration_fields data =
+  List.init 3 (fun i -> slice data ((2 - i) * ocaml_int_bits) ocaml_int_bits)
+
+let duration circuit pos fields =
+  value circuit pos Duration zero (concat (List.map show fields))
+
+let negate_duration circuit pos v =
+  duration_fields v.data
+  |> List.map (fun field ->
+      wire circuit ocaml_int_bits ("-" ^ signed ocaml_int_bits (show field)))
+  |> duration circuit pos
+
+let days_duration circuit pos days =
+  let empty = literal ocaml_int_bits Z.zero in
+  value circuit pos Duration zero
+    (concat [empty; empty; signed ocaml_int_bits (show days)])
+
+let compare_signed circuit pos op a b =
+  let bits = max a.bits b.bits in
+  value circuit pos Bit zero
+    (Printf.sprintf "(%s %s %s)"
+       (signed bits (show a))
+       op
+       (signed bits (show b)))
+
+let compare_duration circuit pos op a b =
+  let components data =
+    match duration_fields data with
+    | [years; months; days] -> years, months, days
+    | _ -> assert false
+  in
+  let ay, am, ad = components a in
+  let by, bm, bd = components b in
+  let months_only = Printf.sprintf "(%s & %s)" (is_zero ad) (is_zero bd) in
+  let days_only =
+    Printf.sprintf "(%s & %s & %s & %s)" (is_zero ay) (is_zero am) (is_zero by)
+      (is_zero bm)
+  in
+  let total_months years months =
+    wire circuit ocaml_int_bits
+      (Printf.sprintf "(%s * 63'sd12 + %s)"
+         (signed ocaml_int_bits (show years))
+         (signed ocaml_int_bits (show months)))
+  in
+  let calendar =
+    compare_signed circuit pos op (total_months ay am) (total_months by bm)
+  in
+  let days = compare_signed circuit pos op ad bd in
+  let comparison = mux months_only (show calendar.data) (show days.data) in
+  (* Equality first compares all three components, even for mixed units. *)
+  let identical =
+    if op = "==" then Printf.sprintf "(%s == %s)" (show a) (show b) else zero
+  in
+  let fatal =
+    Printf.sprintf "~(%s | %s | %s)" months_only days_only identical
+  in
+  with_fatal circuit [fatal]
+    (value circuit pos Bit zero (or_ [identical; comparison]))
+
+let calendar_date circuit rhs =
+  circuit.uses_calendar <- true;
+  let call = wire circuit (date_bits + 1) rhs in
+  {
+    layout = Date;
+    data = slice call 0 date_bits;
+    fatal = show (slice call date_bits 1);
+  }
+
+let shift_date circuit round date period =
+  let mode =
+    match round with
+    | Catala_runtime.AbortOnRound -> 0
+    | Catala_runtime.RoundDown -> 1
+    | Catala_runtime.RoundUp -> 2
+  in
+  let args = show date.data :: List.map show (duration_fields period.data) in
+  calendar_date circuit
+    (Printf.sprintf "catala_shift_date(%s, 2'd%d)" (String.concat ", " args)
+       mode)
+
+(* The standard weekday helper indexes fixed tables through List.nth_element.
+   Its indices are one-based and an index outside the table returns Absent. *)
+let nth_element circuit pos list index =
+  let length, element = array_shape ~pos list in
+  let layout = Sum [Bit; element] in
+  let absent = value circuit pos layout zero "'0" in
+  let selected =
+    List.init length (fun i -> i)
+    |> List.fold_left
+         (fun otherwise i ->
+           let item = array_element pos list element i in
+           let number = Z.of_int (i + 1) in
+           let bits = signed_width number in
+           let n = wire circuit bits (literal bits number) in
+           let test = compare_signed circuit pos "==" index.data n in
+           let present =
+             value circuit pos layout zero
+               (concat ["1'b1"; show item.data; zero])
+           in
+           select circuit pos (show test.data) present otherwise)
+         absent
+  in
+  with_fatal circuit [signed_overflow ocaml_int_bits index.data] selected
+
+let apply_intrinsic circuit pos intrinsic args =
+  let result =
+    match intrinsic, args with
+    | Of_ymd, [_position; year; month; day] ->
+      let fields = List.map (fun v -> v.data) [year; month; day] in
+      let args = List.map (fun field -> signed date_bits (show field)) fields in
+      let result =
+        calendar_date circuit
+          ("catala_make_date(" ^ String.concat ", " args ^ ")")
+      in
+      with_fatal circuit (List.map (signed_overflow date_bits) fields) result
+    | To_ymd, [date] ->
+      circuit.uses_calendar <- true;
+      (* The helper returns {year, month, day}; tuples store field zero low. *)
+      let parts =
+        wire circuit (3 * date_bits)
+          ("catala_date_parts(" ^ show date.data ^ ")")
+      in
+      value circuit pos
+        (Product (List.init 3 (fun _ -> Signed date_bits)))
+        zero
+        (pack
+           (List.init 3 (fun i ->
+                show (slice parts ((2 - i) * date_bits) date_bits))))
+    | Last_day, [date] ->
+      calendar_date circuit ("catala_last_day(" ^ show date.data ^ ")")
+    | Add_rounded round, [date; period] -> shift_date circuit round date period
+    | Nth_element, [list; index] -> nth_element circuit pos list index
+    | _ -> reject ~pos "invalid arguments to a standard library intrinsic"
+  in
+  strict circuit args result
+
 let compile_primitive circuit pos (op : dcalc operator) args =
   let data v = show v.data in
   let emit layout = value circuit pos layout zero in
@@ -487,6 +684,7 @@ let compile_primitive circuit pos (op : dcalc operator) args =
     | Or, [a; b] -> binary "|" a b
     | Xor, [a; b] -> binary "^" a b
     | (Minus_int | Minus_mon), [v] -> integer (negate circuit pos v.data)
+    | Minus_dur, [v] -> negate_duration circuit pos v
     | Minus_rat, [v] ->
       let v = ratio v in
       fraction { v with num = negate circuit pos v.num }
@@ -496,6 +694,45 @@ let compile_primitive circuit pos (op : dcalc operator) args =
       arithmetic "-" (max (bits a) (bits b) + 1) a b
     | (Mult_int_int | Mult_mon_int), [a; b] ->
       arithmetic "*" (bits a + bits b) a b
+    | Add_dat_dur round, [date; period] -> shift_date circuit round date period
+    | Sub_dat_dur round, [date; period] ->
+      shift_date circuit round date (negate_duration circuit pos period)
+    | Sub_dat_dat, [a; b] ->
+      let seconds = signed_op circuit pos "-" (date_bits + 1) a.data b.data in
+      let days =
+        wire circuit ocaml_int_bits
+          (signed ocaml_int_bits
+             (Printf.sprintf "(%s / 65'sd86400)"
+                (signed seconds.bits (show seconds))))
+      in
+      days_duration circuit pos days
+    | (Add_dur_dur | Sub_dur_dur), [a; b] ->
+      let symbol = match op with Add_dur_dur -> "+" | _ -> "-" in
+      List.map2
+        (signed_op circuit pos symbol ocaml_int_bits)
+        (duration_fields a.data) (duration_fields b.data)
+      |> duration circuit pos
+    | Mult_dur_int, [period; factor] ->
+      let fields =
+        List.map
+          (fun part ->
+            signed_op circuit pos "*" ocaml_int_bits part factor.data)
+          (duration_fields period.data)
+      in
+      with_fatal circuit
+        [signed_overflow ocaml_int_bits factor.data]
+        (duration circuit pos fields)
+    | Div_dur_dur, [a; b] ->
+      let days period =
+        match duration_fields period.data with
+        | [years; months; days] ->
+          ( integer days,
+            Printf.sprintf "(%s != '0 || %s != '0)" (show years) (show months) )
+        | _ -> assert false
+      in
+      let a, invalid_a = days a in
+      let b, invalid_b = days b in
+      with_fatal circuit [invalid_a; invalid_b] (quotient ~money:false a b)
     | Add_rat_rat, [a; b] ->
       fraction (combine_ratios circuit pos "+" (ratio a) (ratio b))
     | Sub_rat_rat, [a; b] ->
@@ -531,16 +768,10 @@ let compile_primitive circuit pos (op : dcalc operator) args =
         | Gt -> ">"
         | _ -> ">="
       in
-      let compare a b =
-        let bits = max a.bits b.bits in
-        emit Bit
-          (Printf.sprintf "(%s %s %s)"
-             (signed bits (show a))
-             symbol
-             (signed bits (show b)))
-      in
+      let compare = compare_signed circuit pos symbol in
       begin match merge pos a.layout b.layout with
-      | Signed _ -> compare a.data b.data
+      | Signed _ | Date -> compare a.data b.data
+      | Duration -> compare_duration circuit pos symbol a.data b.data
       | Rational _ ->
         let a = ratio a in
         let b = ratio b in
@@ -575,7 +806,7 @@ let rec compile circuit ctx env (e : expr) =
   | EVar var ->
     begin match find env pos var with
     | Value v -> v
-    | Function _ ->
+    | Function _ | Intrinsic _ ->
       reject ~pos "functions cannot be represented as hardware values"
     end
   | ELit (LBool b) -> emit Bit (if b then "1'b1" else zero)
@@ -592,9 +823,21 @@ let rec compile circuit ctx env (e : expr) =
     emit
       (Rational (num_bits, den_bits))
       (concat [literal num_bits num; literal den_bits den])
-  | ELit _ ->
-    reject ~pos
-      "only Boolean, unit, integer, money and decimal literals are supported"
+  | ELit (LDate date) ->
+    let timestamp = Systemverilog_calendar.timestamp date in
+    if not (Z.fits_int64 timestamp) then
+      reject ~pos "date exceeds the signed 64-bit Unix timestamp range";
+    emit Date (literal date_bits timestamp)
+  | ELit (LDuration period) ->
+    let years, months, days =
+      Catala_runtime.duration_to_years_months_days period
+    in
+    emit Duration
+      (concat
+         (List.map
+            (fun n -> literal ocaml_int_bits (Z.of_int n))
+            [years; months; days]))
+  | EPos _ -> emit Position zero
   | EFatalError _ ->
     let layout = fallback () in
     value circuit pos layout "1'b1" (literal (width pos layout) Z.zero)
@@ -679,7 +922,9 @@ let rec compile circuit ctx env (e : expr) =
             let branch = EnumConstructor.Map.find cons cases in
             let payload = project pos v layouts index in
             let branch =
-              apply circuit ctx pos (bind_function env branch) [Value payload]
+              apply circuit ctx pos
+                (bind_function ctx env branch)
+                [Value payload]
             in
             let test =
               Printf.sprintf "(%s == %s)" tag
@@ -695,7 +940,7 @@ let rec compile circuit ctx env (e : expr) =
     | _ -> reject ~pos "expected an enumeration"
     end
   | EApp { f; args; _ } ->
-    let f = bind_function env f in
+    let f = bind_function ctx env f in
     let args = List.map (compile_binding circuit ctx env) args in
     apply circuit ctx pos f args
   | EAppOp { op = Tag _, _; args = [e]; _ } -> lower e
@@ -727,7 +972,7 @@ let rec compile circuit ctx env (e : expr) =
     strict circuit [a; b]
       (array circuit pos (array_elements ~pos a @ array_elements ~pos b))
   | EAppOp { op = Map, _; args = [f; e]; _ } ->
-    let f = bind_function env f in
+    let f = bind_function ctx env f in
     let v = lower e in
     let result =
       List.map
@@ -736,7 +981,7 @@ let rec compile circuit ctx env (e : expr) =
     in
     strict circuit [v] (array circuit pos result)
   | EAppOp { op = Fold, _; args = [f; init; e]; _ } ->
-    let f = bind_function env f in
+    let f = bind_function ctx env f in
     let init = lower init in
     let v = lower e in
     let result =
@@ -752,8 +997,7 @@ let rec compile circuit ctx env (e : expr) =
   | EAssert _ -> reject ~pos "assertions are outside the supported fragment"
   | EExternal _ ->
     reject ~pos "external definitions cannot be elaborated into a circuit"
-  | EAbs _ | EPos _ | EBad ->
-    reject ~pos "expression is outside the supported fragment"
+  | EAbs _ | EBad -> reject ~pos "expression is outside the supported fragment"
   | _ -> .
 
 and compile_projection pos v index =
@@ -762,7 +1006,7 @@ and compile_projection pos v index =
   | _ -> reject ~pos "expected a product layout"
 
 and compile_binding circuit ctx env e =
-  if is_function (Expr.ty e) then bind_function env e
+  if is_function (Expr.ty e) then bind_function ctx env e
   else Value (compile circuit ctx env e)
 
 and apply circuit ctx pos f args =
@@ -778,29 +1022,44 @@ and apply circuit ctx pos f args =
     in
     let result = compile circuit ctx env body in
     let strict_args =
-      List.filter_map (function Value v -> Some v | Function _ -> None) args
+      List.filter_map
+        (function Value v -> Some v | Function _ | Intrinsic _ -> None)
+        args
     in
     strict circuit strict_args result
   | Value _ -> reject ~pos "expected a statically resolved local function"
+  | Intrinsic intrinsic ->
+    let args =
+      List.map
+        (function
+          | Value v -> v
+          | _ ->
+            reject ~pos
+              "expected a value argument to a standard library intrinsic")
+        args
+    in
+    apply_intrinsic circuit pos intrinsic args
 
-let rec has_decimal = function
-  | Rational _ -> true
-  | Product fields | Sum fields -> List.exists has_decimal fields
-  | Array (_, payload) | Default payload -> has_decimal payload
-  | No_payload | Bit | Signed _ -> false
+let rec contains_layout kind = function
+  | Product fields | Sum fields -> List.exists (contains_layout kind) fields
+  | Array (_, payload) | Default payload -> contains_layout kind payload
+  | leaf -> kind leaf
+
+let is_decimal = function Rational _ -> true | _ -> false
+let is_calendar = function Date | Duration -> true | _ -> false
+let needs_input_check = function Date | Rational _ -> true | _ -> false
 
 (* Only present defaults and selected enum slots can contribute a boundary
-   error. The other payload bits may have a zero denominator. *)
-let rec map_decimals circuit pos f v =
-  if not (has_decimal v.layout) then v
+   error. The other payload bits are immaterial. *)
+let rec map_boundary circuit pos kind f v =
+  if not (contains_layout kind v.layout) then v
   else
-    let map = map_decimals circuit pos f in
+    let map = map_boundary circuit pos kind f in
     let payload layout data = map { layout; data; fatal = zero } in
     let fields layouts = List.map2 payload layouts (split pos layouts v.data) in
     let gate test error = if error = zero then zero else mux test error zero in
     let result =
       match v.layout with
-      | Rational _ -> f v
       | Product layouts ->
         let fields = fields layouts in
         aggregate circuit pos
@@ -834,13 +1093,19 @@ let rec map_decimals circuit pos f v =
             (concat [present; show field.data])
         in
         with_fatal circuit [gate present field.fatal] result
-      | No_payload | Bit | Signed _ -> v
+      | _ -> f v
     in
     with_fatal circuit [v.fatal] result
 
-let check_decimal_input circuit pos v =
-  let ratio = as_ratio circuit pos v in
-  with_fatal circuit [is_zero ratio.den] v
+let check_input circuit pos v =
+  let invalid =
+    match v.layout with
+    | Date ->
+      Printf.sprintf "(%s %% 64'sd86400 != 64'sd0)"
+        (signed date_bits (show v.data))
+    | _ -> is_zero (as_ratio circuit pos v).den
+  in
+  with_fatal circuit [invalid] v
 
 let narrow_decimal_output circuit pos v =
   let ratio = as_ratio circuit pos v in
@@ -865,12 +1130,7 @@ let narrow_decimal_output circuit pos v =
         den = divide_unsigned circuit ratio.den.bits ratio.den gcd;
       }
   in
-  let num_overflow =
-    if ratio.num.bits <= bits then zero
-    else
-      Printf.sprintf "(%s != %s)" (show ratio.num)
-        (signed ratio.num.bits (show (slice ratio.num 0 bits)))
-  in
+  let num_overflow = signed_overflow bits ratio.num in
   let den_overflow =
     if ratio.den.bits <= bits then zero
     else "(|" ^ show (slice ratio.den bits (ratio.den.bits - bits)) ^ ")"
@@ -890,6 +1150,7 @@ type scope_module = {
   fatal : string;
   wires : (signal * string) list;
   gcd_widths : int list;
+  uses_calendar : bool;
 }
 
 type program = scope_module list
@@ -906,26 +1167,30 @@ let unique_name used prefix name =
 
 let compile_scope ctx items name scope =
   let pos = Mark.get (ScopeName.get_info name) in
-  let circuit = { wires = []; next_wire = 0; gcd_widths = [] } in
+  let circuit =
+    { wires = []; next_wire = 0; gcd_widths = []; uses_calendar = false }
+  in
   let env, top_values =
     List.fold_left
       (fun (env, top_values) (var, item) ->
         let binding =
           match item with
           | ScopeDef (_, body) ->
-            bind_function env (Expr.unbox (Scope.to_expr ctx body))
+            bind_function ctx env (Expr.unbox (Scope.to_expr ctx body))
           | Topdef (_, _, _, e) -> compile_binding circuit ctx env e
         in
         let top_values =
           match binding with
           | Value v -> v :: top_values
-          | Function _ -> top_values
+          | Function _ | Intrinsic _ -> top_values
         in
         Var.Map.add var binding env, top_values)
       (Var.Map.empty, []) items
   in
   let port_names = ref String.Set.empty in
   let port prefix label layout pos =
+    if contains_layout (( = ) Position) layout then
+      reject ~pos "source positions cannot be emitted as values";
     let label = unique_name port_names prefix label in
     { label; bits = width pos layout; port_layout = layout }
   in
@@ -941,10 +1206,10 @@ let compile_scope ctx items name scope =
            let v =
              { layout; data = signal port.label port.bits; fatal = zero }
            in
+           let pos = Mark.get ty in
            ( port,
-             map_decimals circuit (Mark.get ty)
-               (check_decimal_input circuit (Mark.get ty))
-               v ))
+             map_boundary circuit pos needs_input_check
+               (check_input circuit pos) v ))
          (fields ctx scope.scope_body_input_struct))
   in
   let input =
@@ -952,7 +1217,7 @@ let compile_scope ctx items name scope =
       (Product (List.map (fun v -> v.layout) input_values))
       input_values
   in
-  let body = bind_function env (Expr.unbox (Scope.to_expr ctx scope)) in
+  let body = bind_function ctx env (Expr.unbox (Scope.to_expr ctx scope)) in
   let result =
     strict circuit top_values (apply circuit ctx pos body [Value input])
   in
@@ -966,7 +1231,7 @@ let compile_scope ctx items name scope =
              let pos = Mark.get ty in
              check_output_layout ctx ty layout;
              let output =
-               map_decimals circuit pos
+               map_boundary circuit pos is_decimal
                  (narrow_decimal_output circuit pos)
                  { layout; data; fatal = zero }
              in
@@ -978,7 +1243,12 @@ let compile_scope ctx items name scope =
     | _ -> reject ~pos "a scope must return an output record"
   in
   let result = with_fatal circuit output_errors result in
-  inputs, outputs, result.fatal, List.rev circuit.wires, circuit.gcd_widths
+  ( inputs,
+    outputs,
+    result.fatal,
+    List.rev circuit.wires,
+    circuit.gcd_widths,
+    circuit.uses_calendar )
 
 (* Elaborate and check the complete design before opening the output file.
    The formatter only prints the validated ports and combinational netlist. *)
@@ -994,11 +1264,12 @@ let validate ?(scopes = []) (prg : typed Ast.program) =
     List.filter_map
       (function
         | _, ScopeDef (name, scope) when selected name ->
-          let inputs, outputs, fatal, wires, gcd_widths =
+          let inputs, outputs, fatal, wires, gcd_widths, uses_calendar =
             compile_scope prg.decl_ctx items name scope
           in
           let name = unique_name module_names "catala_" (ScopeName.base name) in
-          Some { name; inputs; outputs; fatal; wires; gcd_widths }
+          Some
+            { name; inputs; outputs; fatal; wires; gcd_widths; uses_calendar }
         | _ -> None)
       items
   in
@@ -1048,14 +1319,15 @@ let format ppf (modules : program) =
      above\n\
      // the payload slots in constructor declaration order, starting at tag \
      zero.\n";
-  let has_decimal_port port = has_decimal port.port_layout in
-  if
+  let has_port kind =
+    let matches port = contains_layout kind port.port_layout in
     List.exists
       (fun m ->
-        List.exists has_decimal_port m.inputs
-        || List.exists (fun (port, _) -> has_decimal_port port) m.outputs)
+        List.exists matches m.inputs
+        || List.exists (fun (port, _) -> matches port) m.outputs)
       modules
-  then
+  in
+  if has_port is_decimal then
     fprintf ppf
       {|// Decimal ports use exact fractions with a positive denominator.
 // The numerator occupies the high bits. Fractions may be unreduced.
@@ -1067,12 +1339,28 @@ typedef struct packed {
 } catala_dec_t;
 `endif
 |};
+  if has_port is_calendar then
+    fprintf ppf
+      {|// Dates are signed Unix seconds at UTC midnight, including pre-1970 dates.
+// Durations contain separate calendar fields, ordered from high to low bits.
+`ifndef CATALA_CALENDAR_T
+`define CATALA_CALENDAR_T
+typedef logic signed [63:0] catala_date_t;
+typedef struct packed {
+  logic signed [62:0] years;
+  logic signed [62:0] months;
+  logic signed [62:0] days;
+} catala_duration_t;
+`endif
+|};
   List.iter
     (fun (m : scope_module) ->
       let port direction { label; bits; port_layout } =
         let typ =
           match port_layout with
           | Rational _ -> "catala_dec_t " ^ label
+          | Date -> "catala_date_t " ^ label
+          | Duration -> "catala_duration_t " ^ label
           | Signed _ -> declaration ~signed:true bits label
           | _ -> declaration bits label
         in
@@ -1086,6 +1374,7 @@ typedef struct packed {
       fprintf ppf "\nmodule %s (\n  %s\n);\n" m.name
         (String.concat ",\n  " ports);
       List.iter (format_gcd ppf) m.gcd_widths;
+      if m.uses_calendar then Systemverilog_calendar.format ppf;
       List.iter
         (fun ((net : signal), rhs) ->
           fprintf ppf "  %s;\n  assign %s = %s;\n"

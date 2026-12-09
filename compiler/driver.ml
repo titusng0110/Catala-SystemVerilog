@@ -1463,7 +1463,9 @@ let systemverilog_flag =
           "Compile the bounded fragment to a combinational SystemVerilog file. \
            Use $(b,-s) to select scopes. Integer and money inputs are signed \
            128-bit words, with money in cents. Decimal ports use a signed \
-           128-bit numerator and a positive 128-bit denominator.")
+           128-bit numerator and a positive 128-bit denominator. Dates use \
+           signed 64-bit Unix seconds at UTC midnight. Durations retain \
+           separate year, month, and day components.")
 
 let systemverilog_t =
   let open Cmdliner in
