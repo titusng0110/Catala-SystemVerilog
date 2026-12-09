@@ -155,6 +155,9 @@ It is otherwise generated from the compiler source code using
 
 to generate the documentation, then open the `doc/odoc.html` file in any browser.
 
+See the [SystemVerilog guide](doc/SystemVerilog.md) for hardware simulation,
+formal verification, and backend limits.
+
 ## Examples
 
 To explore the different programs written in Catala, see [the dedicated
