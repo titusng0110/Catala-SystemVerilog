@@ -994,7 +994,11 @@ let rec compile circuit ctx env (e : expr) =
     reject ~pos "filter produces an array whose length is not statically known"
   | EAppOp { op = op, _; args; _ } ->
     compile_primitive circuit pos op (List.map lower args)
-  | EAssert _ -> reject ~pos "assertions are outside the supported fragment"
+  | EAssert pred ->
+    let pred = lower pred in
+    let result = value circuit pos Bit pred.fatal zero in
+    if Global.options.no_fail_on_assert then result
+    else with_fatal circuit ["~" ^ show pred.data] result
   | EExternal _ ->
     reject ~pos "external definitions cannot be elaborated into a circuit"
   | EAbs _ | EBad -> reject ~pos "expression is outside the supported fragment"
