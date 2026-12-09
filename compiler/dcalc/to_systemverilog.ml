@@ -1796,6 +1796,91 @@ let format_formal ppf m =
     proof.checks;
   fprintf ppf "  end\n`endif\n"
 
+let format_simulation_decimal ppf =
+  (* Verilator's numeric plusarg conversion goes through a 64-bit integer.
+     Read the argument as text to preserve the entire signed port width. *)
+  Format.fprintf ppf
+    {|  localparam integer DECIMAL_BITS = %d;
+  function automatic logic [DECIMAL_BITS-1:0] read_decimal(input string port_name);
+    string text;
+    bit negative;
+    integer first_digit;
+    logic [7:0] character;
+    logic [DECIMAL_BITS-1:0] digit, magnitude, limit;
+    if (!$value$plusargs({port_name, "=%%s"}, text))
+      $fatal(1, "Expected +%%s=<value>", port_name);
+    negative = text[0] == "-";
+    first_digit = (negative || text[0] == "+") ? 1 : 0;
+    if (first_digit == text.len())
+      $fatal(1, "Expected decimal digits for +%%s", port_name);
+    limit = DECIMAL_BITS'(1) << (DECIMAL_BITS - 1);
+    if (!negative) limit = limit - 1'b1;
+    magnitude = '0;
+    for (integer i = first_digit; i < text.len(); i = i + 1) begin
+      character = text[i];
+      if (character < "0" || character > "9")
+        $fatal(1, "Expected decimal digits for +%%s", port_name);
+      digit = DECIMAL_BITS'(character) - DECIMAL_BITS'("0");
+      if (magnitude > (limit - digit) / DECIMAL_BITS'(10))
+        $fatal(1, "Value for +%%s is outside the signed port range", port_name);
+      magnitude = magnitude * DECIMAL_BITS'(10) + digit;
+    end
+    read_decimal = negative ? -magnitude : magnitude;
+  endfunction
+|}
+    numeric_port_bits
+
+let format_simulation ppf m =
+  let open Format in
+  let outputs = List.map fst m.outputs in
+  let ports = m.inputs @ outputs in
+  let radix port =
+    match port.port_layout with Bit | Signed _ | Date -> 'd' | _ -> 'h'
+  in
+  fprintf ppf "\nmodule _%s_sim;\n" m.name;
+  List.iter
+    (fun port ->
+      let signed =
+        match port.port_layout with Signed _ | Date -> true | _ -> false
+      in
+      fprintf ppf "  %s;\n" (declaration ~signed port.bits port.label))
+    ports;
+  let connections =
+    List.map
+      (fun (port : port) -> Printf.sprintf ".%s(%s)" port.label port.label)
+      ports
+    @ [".fatal(fatal)"]
+  in
+  fprintf ppf "  logic fatal;\n  %s dut (\n    %s\n  );\n" m.name
+    (String.concat ",\n    " connections);
+  if
+    List.exists
+      (fun port -> match port.port_layout with Signed _ -> true | _ -> false)
+      m.inputs
+  then format_simulation_decimal ppf;
+  fprintf ppf "  initial begin\n";
+  List.iter
+    (fun (port : port) ->
+      match port.port_layout with
+      | Signed _ ->
+        fprintf ppf "    %s = read_decimal(\"%s\");\n" port.label port.label
+      | _ ->
+        fprintf ppf
+          "    if (!$value$plusargs(\"%s=%%%c\", %s) || $isunknown(%s))\n\
+          \      $fatal(1, \"Expected +%s=<value>\");\n"
+          port.label (radix port) port.label port.label port.label)
+    m.inputs;
+  fprintf ppf
+    "    #1;\n\
+    \    $display(\"fatal=%%b\", fatal);\n\
+    \    if (fatal !== 1'b0) $fatal(1, \"Catala evaluation failed\");\n";
+  List.iter
+    (fun port ->
+      let format = if radix port = 'h' then "0x%0h" else "%0d" in
+      fprintf ppf "    $display(\"%s=%s\", %s);\n" port.label format port.label)
+    outputs;
+  fprintf ppf "    $finish;\n  end\nendmodule\n"
+
 let format ppf (modules : program) =
   let open Format in
   fprintf ppf
@@ -1872,7 +1957,10 @@ typedef struct packed {
       fprintf ppf "  assign fatal = %s;\n" m.fatal;
       format_formal ppf m;
       fprintf ppf "endmodule\n")
-    modules
+    modules;
+  fprintf ppf "\n`ifdef SIM\n";
+  List.iter (format_simulation ppf) modules;
+  fprintf ppf "`endif\n"
 
 let format_sby ~filename ppf (modules : program) =
   let open Format in
