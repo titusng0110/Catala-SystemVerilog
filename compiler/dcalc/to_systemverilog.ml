@@ -24,6 +24,7 @@ type layout =
   | No_payload
   | Bit
   | Signed of int
+  | Rational of int * int
   | Product of layout list
   | Array of int * layout
   | Sum of layout list
@@ -31,6 +32,8 @@ type layout =
 
 let reject ~pos fmt = Message.error ~pos ("SystemVerilog: " ^^ fmt)
 let max_width = 0x7fff_ffff
+let numeric_port_bits = 128
+let decimal_port = Rational (numeric_port_bits, numeric_port_bits)
 
 let checked_width pos n =
   if n < 1 || n > max_width then
@@ -42,6 +45,7 @@ let tag_width cases = max 1 (Z.numbits (Z.of_int (List.length cases - 1)))
 let rec width pos = function
   | No_payload | Bit -> 1
   | Signed bits -> checked_width pos bits
+  | Rational (num, den) -> checked_width pos (num + den)
   | Product fields -> max 1 (fields_width pos fields)
   | Array (length, element) ->
     let bits = width pos element in
@@ -61,6 +65,7 @@ let rec merge pos a b =
   | No_payload, shape | shape, No_payload -> shape
   | Bit, Bit -> Bit
   | Signed a, Signed b -> Signed (max a b)
+  | Rational (an, ad), Rational (bn, bd) -> Rational (max an bn, max ad bd)
   | Product a, Product b -> Product (List.map2 (merge pos) a b)
   | Sum a, Sum b -> Sum (List.map2 (merge pos) a b)
   | Default a, Default b -> Default (merge pos a b)
@@ -86,7 +91,9 @@ let rec layout_of_type ~port ctx ((ty, pos) as typ) =
   let layout = layout_of_type ~port ctx in
   match ty with
   | TLit (TUnit | TBool) -> Bit
-  | TLit (TInt | TMoney) -> if port then Signed 64 else No_payload
+  | TLit (TInt | TMoney) ->
+    if port then Signed numeric_port_bits else No_payload
+  | TLit TRat -> if port then decimal_port else Rational (1, 1)
   | TTuple tys -> Product (List.map layout tys)
   | TStruct name ->
     Product (List.map (fun (_, ty) -> layout ty) (fields ctx name))
@@ -145,11 +152,19 @@ let mux test yes no = Printf.sprintf "(%s ? %s : %s)" test yes no
 let literal bits n =
   Printf.sprintf "%d'h%s" bits (Z.format "%x" (Z.extract n 0 bits))
 
+let signed_width n = 1 + Z.numbits (if Z.sign n < 0 then Z.lognot n else n)
+
 let signed_literal n =
-  let bits = 1 + Z.numbits (if Z.sign n < 0 then Z.lognot n else n) in
+  let bits = signed_width n in
   Signed bits, literal bits n
 
 let signed bits data = Printf.sprintf "%d'($signed(%s))" bits data
+let unsigned bits data = Printf.sprintf "%d'($unsigned(%s))" bits data
+
+type ratio = { num : signal; den : signal }
+
+let ratio_slices num den data =
+  { num = slice data den num; den = slice data 0 den }
 
 let declaration ?(signed = false) bits name =
   let typ = if signed then "logic signed" else "logic" in
@@ -159,6 +174,7 @@ let declaration ?(signed = false) bits name =
 type circuit = {
   mutable wires : (signal * string) list;
   mutable next_wire : int;
+  mutable gcd_widths : int list;
 }
 
 let wire circuit bits rhs =
@@ -184,13 +200,20 @@ let split pos layouts data =
   fields
 
 (* Repack values only when control flow or an array needs a common layout.
-   Numeric fields are always widened with their sign. *)
+   Sign-extend signed data and zero-extend denominators. *)
 let rec repack pos from target data =
   if from = target then show data
   else
     match from, target with
     | No_payload, _ -> literal (width pos target) Z.zero
     | Signed _, Signed bits -> signed bits (show data)
+    | Rational (num, den), Rational (target_num, target_den) ->
+      let ratio = ratio_slices num den data in
+      concat
+        [
+          signed target_num (show ratio.num);
+          unsigned target_den (show ratio.den);
+        ]
     | Product from, Product target -> pack (repack_fields pos from target data)
     | Array (n, from), Array (_, target) ->
       pack
@@ -325,37 +348,180 @@ let number_bits ~pos v =
   | No_payload -> 1
   | _ -> reject ~pos "expected an integer or money amount"
 
+let ratio_value circuit pos ratio =
+  value circuit pos
+    (Rational (ratio.num.bits, ratio.den.bits))
+    zero
+    (concat [show ratio.num; show ratio.den])
+
+let unsigned_literal circuit n =
+  let bits = max 1 (Z.numbits n) in
+  wire circuit bits (literal bits n)
+
+let as_ratio circuit pos v =
+  match v.layout with
+  | Rational (num, den) -> ratio_slices num den v.data
+  | Signed _ | No_payload ->
+    { num = v.data; den = unsigned_literal circuit Z.one }
+  | _ -> reject ~pos "expected a numeric operand"
+
+let signed_op circuit pos op bits a b =
+  let bits = checked_width pos bits in
+  wire circuit bits
+    (Printf.sprintf "(%s %s %s)"
+       (signed bits (show a))
+       op
+       (signed bits (show b)))
+
+let scale_num circuit pos num factor =
+  (* A signed n-bit numerator times an unsigned d-bit factor fits n+d bits.
+     The explicit zero bit keeps even the largest denominator positive. *)
+  let bits = checked_width pos (num.bits + factor.bits) in
+  wire circuit bits
+    (Printf.sprintf "(%s * %s)"
+       (signed bits (show num))
+       (signed bits (concat [zero; show factor])))
+
+let multiply_den circuit pos lhs rhs =
+  let bits = checked_width pos (lhs.bits + rhs.bits) in
+  wire circuit bits
+    (Printf.sprintf "(%s * %s)"
+       (unsigned bits (show lhs))
+       (unsigned bits (show rhs)))
+
+let negative num = show (slice num (num.bits - 1) 1)
+
+let change_sign circuit bits neg num =
+  let data = unsigned bits (show num) in
+  wire circuit bits (mux neg ("-" ^ data) data)
+
+let magnitude circuit num = change_sign circuit num.bits (negative num) num
+
+let negate circuit pos num =
+  let bits = checked_width pos (num.bits + 1) in
+  wire circuit bits ("-" ^ signed bits (show num))
+
+let is_zero data = Printf.sprintf "(%s == '0)" (show data)
+
+let divide_unsigned circuit bits dividend divisor =
+  let operand_bits = max dividend.bits divisor.bits in
+  let rhs =
+    Printf.sprintf "(%s / %s)"
+      (unsigned operand_bits (show dividend))
+      (unsigned operand_bits (show divisor))
+  in
+  wire circuit bits (mux (is_zero divisor) "'0" (unsigned bits rhs))
+
+let combine_ratios circuit pos op a b =
+  let left = scale_num circuit pos a.num b.den in
+  let right = scale_num circuit pos b.num a.den in
+  {
+    num = signed_op circuit pos op (1 + max left.bits right.bits) left right;
+    den = multiply_den circuit pos a.den b.den;
+  }
+
+let multiply_ratios circuit pos a b =
+  {
+    num = signed_op circuit pos "*" (a.num.bits + b.num.bits) a.num b.num;
+    den = multiply_den circuit pos a.den b.den;
+  }
+
+let divide_ratios circuit pos a b =
+  let num = scale_num circuit pos a.num b.den in
+  let bits = checked_width pos (num.bits + 1) in
+  let extended = wire circuit bits (signed bits (show num)) in
+  {
+    num = change_sign circuit bits (negative b.num) extended;
+    den = multiply_den circuit pos a.den (magnitude circuit b.num);
+  }
+
+let round_ratio circuit pos ~nearest ratio =
+  let abs = magnitude circuit ratio.num in
+  let num, den =
+    if nearest then
+      (* Catala rounds ties away from zero: floor((2*abs(num)+den)/(2*den)). *)
+      let bits = checked_width pos (1 + max (abs.bits + 1) ratio.den.bits) in
+      let num =
+        wire circuit bits
+          (Printf.sprintf "(%s + %s)"
+             (unsigned bits (concat [show abs; zero]))
+             (unsigned bits (show ratio.den)))
+      in
+      let den =
+        wire circuit (ratio.den.bits + 1) (concat [show ratio.den; zero])
+      in
+      num, den
+    else abs, ratio.den
+  in
+  let quotient = divide_unsigned circuit ratio.num.bits num den in
+  change_sign circuit ratio.num.bits (negative ratio.num) quotient
+
 let compile_primitive circuit pos (op : dcalc operator) args =
   let data v = show v.data in
-  let unary op v = Bit, Printf.sprintf "(%s%s)" op (data v) in
-  let binary op a b = Bit, Printf.sprintf "(%s %s %s)" (data a) op (data b) in
+  let emit layout = value circuit pos layout zero in
+  let integer data = { layout = Signed data.bits; data; fatal = zero } in
+  let unary op v = emit Bit (Printf.sprintf "(%s%s)" op (data v)) in
+  let binary op a b =
+    emit Bit (Printf.sprintf "(%s %s %s)" (data a) op (data b))
+  in
   let arithmetic op result_bits a b =
-    let bits = checked_width pos result_bits in
-    ( Signed bits,
-      Printf.sprintf "(%s %s %s)"
-        (signed bits (data a))
-        op
-        (signed bits (data b)) )
+    integer (signed_op circuit pos op result_bits a.data b.data)
   in
   let bits = number_bits ~pos in
-  let layout, rhs =
+  let ratio = as_ratio circuit pos in
+  let fraction = ratio_value circuit pos in
+  let hundred () = unsigned_literal circuit (Z.of_int 100) in
+  let whole num = fraction { num; den = unsigned_literal circuit Z.one } in
+  let rounded v = round_ratio circuit pos ~nearest:true v in
+  let quotient ~money a b =
+    let a = ratio a in
+    let b = ratio b in
+    let q = divide_ratios circuit pos a b in
+    let result = if money then integer (rounded q) else fraction q in
+    with_fatal circuit [is_zero b.num] result
+  in
+  let result =
     match op, args with
     | Not, [v] -> unary "~" v
     | And, [a; b] -> binary "&" a b
     | Or, [a; b] -> binary "|" a b
     | Xor, [a; b] -> binary "^" a b
-    | (Minus_int | Minus_mon), [v] ->
-      let bits = checked_width pos (bits v + 1) in
-      Signed bits, "-" ^ signed bits (data v)
+    | (Minus_int | Minus_mon), [v] -> integer (negate circuit pos v.data)
+    | Minus_rat, [v] ->
+      let v = ratio v in
+      fraction { v with num = negate circuit pos v.num }
     | (Add_int_int | Add_mon_mon), [a; b] ->
       arithmetic "+" (max (bits a) (bits b) + 1) a b
     | (Sub_int_int | Sub_mon_mon), [a; b] ->
       arithmetic "-" (max (bits a) (bits b) + 1) a b
     | (Mult_int_int | Mult_mon_int), [a; b] ->
       arithmetic "*" (bits a + bits b) a b
-    | ToMoney_int, [v] ->
-      let factor = value circuit pos (Signed 8) zero "8'd100" in
-      arithmetic "*" (bits v + 8) v factor
+    | Add_rat_rat, [a; b] ->
+      fraction (combine_ratios circuit pos "+" (ratio a) (ratio b))
+    | Sub_rat_rat, [a; b] ->
+      fraction (combine_ratios circuit pos "-" (ratio a) (ratio b))
+    | Mult_rat_rat, [a; b] ->
+      fraction (multiply_ratios circuit pos (ratio a) (ratio b))
+    | Mult_mon_rat, [a; b] ->
+      integer (rounded (multiply_ratios circuit pos (ratio a) (ratio b)))
+    | (Div_int_int | Div_rat_rat | Div_mon_mon), [a; b] ->
+      quotient ~money:false a b
+    | (Div_mon_int | Div_mon_rat), [a; b] -> quotient ~money:true a b
+    | ToRat_int, [v] -> whole v.data
+    | ToRat_mon, [v] -> fraction { num = v.data; den = hundred () }
+    | ToMoney_int, [v] -> integer (scale_num circuit pos v.data (hundred ()))
+    | ToMoney_rat, [v] ->
+      let v = ratio v in
+      integer
+        (rounded { v with num = scale_num circuit pos v.num (hundred ()) })
+    | ToInt_rat, [v] ->
+      integer (round_ratio circuit pos ~nearest:false (ratio v))
+    | ToInt_mon, [v] -> integer (rounded { num = v.data; den = hundred () })
+    | Round_rat, [v] -> whole (rounded (ratio v))
+    | Round_mon, [v] ->
+      let factor = hundred () in
+      integer
+        (scale_num circuit pos (rounded { num = v.data; den = factor }) factor)
     | (Eq | Lt | Lte | Gt | Gte), [a; b] ->
       let symbol =
         match op with
@@ -365,14 +531,22 @@ let compile_primitive circuit pos (op : dcalc operator) args =
         | Gt -> ">"
         | _ -> ">="
       in
-      let layout = merge pos a.layout b.layout in
-      begin match layout with
-      | Signed bits ->
-        ( Bit,
-          Printf.sprintf "(%s %s %s)"
-            (signed bits (data a))
-            symbol
-            (signed bits (data b)) )
+      let compare a b =
+        let bits = max a.bits b.bits in
+        emit Bit
+          (Printf.sprintf "(%s %s %s)"
+             (signed bits (show a))
+             symbol
+             (signed bits (show b)))
+      in
+      begin match merge pos a.layout b.layout with
+      | Signed _ -> compare a.data b.data
+      | Rational _ ->
+        let a = ratio a in
+        let b = ratio b in
+        compare
+          (scale_num circuit pos a.num b.den)
+          (scale_num circuit pos b.num a.den)
       | Bit | No_payload -> binary symbol a b
       | _ -> reject ~pos "comparison requires scalar operands"
       end
@@ -380,7 +554,7 @@ let compile_primitive circuit pos (op : dcalc operator) args =
       reject ~pos "operator %s has no exact lowering in the supported fragment"
         (Operator.name op)
   in
-  strict circuit args (value circuit pos layout zero rhs)
+  strict circuit args result
 
 let rec compile circuit ctx env (e : expr) =
   let pos = Expr.pos e in
@@ -409,8 +583,18 @@ let rec compile circuit ctx env (e : expr) =
   | ELit (LInt n | LMoney n) ->
     let layout, rhs = signed_literal n in
     emit layout rhs
+  | ELit (LRat q) ->
+    let num, den = Q.num q, Q.den q in
+    if Z.sign den <= 0 then
+      reject ~pos "a decimal requires a positive denominator";
+    let num_bits = signed_width num in
+    let den_bits = Z.numbits den in
+    emit
+      (Rational (num_bits, den_bits))
+      (concat [literal num_bits num; literal den_bits den])
   | ELit _ ->
-    reject ~pos "only Boolean, unit, integer and money literals are supported"
+    reject ~pos
+      "only Boolean, unit, integer, money and decimal literals are supported"
   | EFatalError _ ->
     let layout = fallback () in
     value circuit pos layout "1'b1" (literal (width pos layout) Z.zero)
@@ -599,7 +783,105 @@ and apply circuit ctx pos f args =
     strict circuit strict_args result
   | Value _ -> reject ~pos "expected a statically resolved local function"
 
-type port = { label : string; bits : int; signed : bool }
+let rec has_decimal = function
+  | Rational _ -> true
+  | Product fields | Sum fields -> List.exists has_decimal fields
+  | Array (_, payload) | Default payload -> has_decimal payload
+  | No_payload | Bit | Signed _ -> false
+
+(* Only present defaults and selected enum slots can contribute a boundary
+   error. The other payload bits may have a zero denominator. *)
+let rec map_decimals circuit pos f v =
+  if not (has_decimal v.layout) then v
+  else
+    let map = map_decimals circuit pos f in
+    let payload layout data = map { layout; data; fatal = zero } in
+    let fields layouts = List.map2 payload layouts (split pos layouts v.data) in
+    let gate test error = if error = zero then zero else mux test error zero in
+    let result =
+      match v.layout with
+      | Rational _ -> f v
+      | Product layouts ->
+        let fields = fields layouts in
+        aggregate circuit pos
+          (Product (List.map (fun field -> field.layout) fields))
+          fields
+      | Array (n, elt) ->
+        array circuit pos (fields (List.init n (fun _ -> elt)))
+      | Sum layouts ->
+        let tag = slice v.data (fields_width pos layouts) (tag_width layouts) in
+        let fields = fields layouts in
+        let errors =
+          List.mapi
+            (fun i field ->
+              let test =
+                Printf.sprintf "(%s == %s)" (show tag)
+                  (literal tag.bits (Z.of_int i))
+              in
+              gate test field.fatal)
+            fields
+        in
+        let layout = Sum (List.map (fun field -> field.layout) fields) in
+        let data =
+          concat (show tag :: List.rev_map (fun field -> show field.data) fields)
+        in
+        with_fatal circuit errors (value circuit pos layout zero data)
+      | Default elt ->
+        let present = present pos elt v.data in
+        let field = payload elt (slice v.data 0 (width pos elt)) in
+        let result =
+          value circuit pos (Default field.layout) zero
+            (concat [present; show field.data])
+        in
+        with_fatal circuit [gate present field.fatal] result
+      | No_payload | Bit | Signed _ -> v
+    in
+    with_fatal circuit [v.fatal] result
+
+let check_decimal_input circuit pos v =
+  let ratio = as_ratio circuit pos v in
+  with_fatal circuit [is_zero ratio.den] v
+
+let narrow_decimal_output circuit pos v =
+  let ratio = as_ratio circuit pos v in
+  let bits = numeric_port_bits in
+  let ratio =
+    if ratio.num.bits <= bits && ratio.den.bits <= bits then ratio
+    else
+      let abs = magnitude circuit ratio.num in
+      let gcd_bits = max abs.bits ratio.den.bits in
+      ignore (checked_width pos (2 * gcd_bits));
+      if not (List.mem gcd_bits circuit.gcd_widths) then
+        circuit.gcd_widths <- gcd_bits :: circuit.gcd_widths;
+      let gcd =
+        wire circuit gcd_bits
+          (Printf.sprintf "catala_gcd_%d(%s, %s)" gcd_bits
+             (unsigned gcd_bits (show abs))
+             (unsigned gcd_bits (show ratio.den)))
+      in
+      let num = divide_unsigned circuit ratio.num.bits abs gcd in
+      {
+        num = change_sign circuit num.bits (negative ratio.num) num;
+        den = divide_unsigned circuit ratio.den.bits ratio.den gcd;
+      }
+  in
+  let num_overflow =
+    if ratio.num.bits <= bits then zero
+    else
+      Printf.sprintf "(%s != %s)" (show ratio.num)
+        (signed ratio.num.bits (show (slice ratio.num 0 bits)))
+  in
+  let den_overflow =
+    if ratio.den.bits <= bits then zero
+    else "(|" ^ show (slice ratio.den bits (ratio.den.bits - bits)) ^ ")"
+  in
+  let result =
+    value circuit pos decimal_port v.fatal
+      (concat [signed bits (show ratio.num); unsigned bits (show ratio.den)])
+  in
+  with_fatal circuit [is_zero ratio.den; num_overflow; den_overflow] result
+
+type port = { label : string; bits : int; port_layout : layout }
 
 type scope_module = {
   name : string;
@@ -607,6 +889,7 @@ type scope_module = {
   outputs : (port * signal) list;
   fatal : string;
   wires : (signal * string) list;
+  gcd_widths : int list;
 }
 
 type program = scope_module list
@@ -623,7 +906,7 @@ let unique_name used prefix name =
 
 let compile_scope ctx items name scope =
   let pos = Mark.get (ScopeName.get_info name) in
-  let circuit = { wires = []; next_wire = 0 } in
+  let circuit = { wires = []; next_wire = 0; gcd_widths = [] } in
   let env, top_values =
     List.fold_left
       (fun (env, top_values) (var, item) ->
@@ -643,9 +926,8 @@ let compile_scope ctx items name scope =
   in
   let port_names = ref String.Set.empty in
   let port prefix label layout pos =
-    let signed = match layout with Signed _ -> true | _ -> false in
     let label = unique_name port_names prefix label in
-    { label; bits = width pos layout; signed }
+    { label; bits = width pos layout; port_layout = layout }
   in
   let inputs, input_values =
     List.split
@@ -656,7 +938,13 @@ let compile_scope ctx items name scope =
            let label = StructField.to_string field in
            let label = String.sub label 0 (String.length label - 3) in
            let port = port "in_" label layout (Mark.get ty) in
-           port, { layout; data = signal port.label port.bits; fatal = zero })
+           let v =
+             { layout; data = signal port.label port.bits; fatal = zero }
+           in
+           ( port,
+             map_decimals circuit (Mark.get ty)
+               (check_decimal_input circuit (Mark.get ty))
+               v ))
          (fields ctx scope.scope_body_input_struct))
   in
   let input =
@@ -668,19 +956,29 @@ let compile_scope ctx items name scope =
   let result =
     strict circuit top_values (apply circuit ctx pos body [Value input])
   in
-  let outputs =
+  let outputs, output_errors =
     match result.layout with
     | Product layouts ->
       let fields = fields ctx scope.scope_body_output_struct in
-      List.map2
-        (fun ((field, ty), layout) data ->
-          check_output_layout ctx ty layout;
-          port "out_" (StructField.to_string field) layout (Mark.get ty), data)
-        (List.combine fields layouts)
-        (split pos layouts result.data)
+      List.split
+      @@ List.map2
+           (fun ((field, ty), layout) data ->
+             let pos = Mark.get ty in
+             check_output_layout ctx ty layout;
+             let output =
+               map_decimals circuit pos
+                 (narrow_decimal_output circuit pos)
+                 { layout; data; fatal = zero }
+             in
+             ( ( port "out_" (StructField.to_string field) output.layout pos,
+                 output.data ),
+               output.fatal ))
+           (List.combine fields layouts)
+           (split pos layouts result.data)
     | _ -> reject ~pos "a scope must return an output record"
   in
-  inputs, outputs, result.fatal, List.rev circuit.wires
+  let result = with_fatal circuit output_errors result in
+  inputs, outputs, result.fatal, List.rev circuit.wires, circuit.gcd_widths
 
 (* Elaborate and check the complete design before opening the output file.
    The formatter only prints the validated ports and combinational netlist. *)
@@ -696,33 +994,89 @@ let validate ?(scopes = []) (prg : typed Ast.program) =
     List.filter_map
       (function
         | _, ScopeDef (name, scope) when selected name ->
-          let inputs, outputs, fatal, wires =
+          let inputs, outputs, fatal, wires, gcd_widths =
             compile_scope prg.decl_ctx items name scope
           in
           let name = unique_name module_names "catala_" (ScopeName.base name) in
-          Some { name; inputs; outputs; fatal; wires }
+          Some { name; inputs; outputs; fatal; wires; gcd_widths }
         | _ -> None)
       items
   in
   if modules = [] then Message.error "SystemVerilog: no local scope to emit";
   modules
 
+let format_gcd ppf bits =
+  (* Binary GCD. Every active iteration decreases the sum of the operands'
+     bit lengths by at least one, so the loop has a static bound. *)
+  Format.fprintf ppf
+    {|  function automatic logic [%d:0] catala_gcd_%d(
+    input logic [%d:0] a, input logic [%d:0] b
+  );
+    logic [%d:0] x, y;
+    integer shift;
+    begin
+      x = a;
+      y = b;
+      shift = 0;
+      for (integer i = 0; i < %d; i = i + 1) begin
+        if (x != '0 && y != '0) begin
+          if (!x[0] && !y[0]) begin
+            x = x >> 1;
+            y = y >> 1;
+            shift = shift + 1;
+          end else if (!x[0]) x = x >> 1;
+          else if (!y[0]) y = y >> 1;
+          else if (x >= y) x = (x - y) >> 1;
+          else y = (y - x) >> 1;
+        end
+      end
+      catala_gcd_%d = (x | y) << shift;
+    end
+  endfunction
+|}
+    (bits - 1) bits (bits - 1) (bits - 1) (bits - 1) (2 * bits) bits
+
 let format ppf (modules : program) =
   let open Format in
   fprintf ppf
     "// Generated by Catala from typed Dcalc. Use binary inputs.\n\
-     // Numeric inputs are signed 64-bit words. Money is expressed in cents.\n\
-     // Numeric outputs use exact signed widths. Output values are valid when \
-     fatal is low.\n\
+     // Integer and money inputs are signed 128-bit words. Money is in cents.\n\
+     // Integer and money outputs are widened as needed. Outputs are valid \
+     when fatal is low.\n\
      // Aggregate fields and array elements are packed from low to high bits.\n\
      // Default inputs put the presence bit above the payload. Enum tags sit \
      above\n\
      // the payload slots in constructor declaration order, starting at tag \
      zero.\n";
+  let has_decimal_port port = has_decimal port.port_layout in
+  if
+    List.exists
+      (fun m ->
+        List.exists has_decimal_port m.inputs
+        || List.exists (fun (port, _) -> has_decimal_port port) m.outputs)
+      modules
+  then
+    fprintf ppf
+      {|// Decimal ports use exact fractions with a positive denominator.
+// The numerator occupies the high bits. Fractions may be unreduced.
+`ifndef CATALA_DEC_T
+`define CATALA_DEC_T
+typedef struct packed {
+  logic signed [127:0] num;
+  logic        [127:0] den;
+} catala_dec_t;
+`endif
+|};
   List.iter
     (fun (m : scope_module) ->
-      let port direction { label; bits; signed } =
-        direction ^ " " ^ declaration ~signed bits label
+      let port direction { label; bits; port_layout } =
+        let typ =
+          match port_layout with
+          | Rational _ -> "catala_dec_t " ^ label
+          | Signed _ -> declaration ~signed:true bits label
+          | _ -> declaration bits label
+        in
+        direction ^ " " ^ typ
       in
       let ports =
         List.map (port "input") m.inputs
@@ -731,6 +1085,7 @@ let format ppf (modules : program) =
       in
       fprintf ppf "\nmodule %s (\n  %s\n);\n" m.name
         (String.concat ",\n  " ports);
+      List.iter (format_gcd ppf) m.gcd_widths;
       List.iter
         (fun ((net : signal), rhs) ->
           fprintf ppf "  %s;\n  assign %s = %s;\n"
