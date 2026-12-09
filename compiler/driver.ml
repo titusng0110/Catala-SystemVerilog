@@ -428,6 +428,19 @@ module Commands = struct
         (Option.value ~default:"stdout" output_file);
       with_output (fun ppf -> f output_file ppf)
 
+  let systemverilog options includes stdlib output scopes =
+    if Option.is_some options.Global.trace then
+      Message.error "SystemVerilog: traces are not supported";
+    let prg, _ =
+      Passes.dcalc options ~includes ~stdlib ~optimize:false
+        ~check_invariants:false ~autotest:false ~typed:Expr.typed
+    in
+    let scopes = List.map (get_scope_uid prg.decl_ctx) scopes in
+    Message.debug "Checking SystemVerilog constraints and elaborating scopes...";
+    let design = Dcalc.To_systemverilog.validate ~scopes prg in
+    get_output_format options output ~ext:"sv" (fun _ ppf ->
+        Dcalc.To_systemverilog.format ppf design)
+
   let html options output print_only_law wrap_weaved_output =
     let prg = Passes.surface options in
     Message.debug "Weaving literate program into HTML";
@@ -1440,10 +1453,45 @@ let raise_help cmdname cmds =
           plugins)
     plugins cmdname cmdname
 
+let systemverilog_flag =
+  let open Cmdliner in
+  Arg.(
+    value
+    & flag
+    & info ["systemverilog"]
+        ~doc:
+          "Compile the bounded fragment to a combinational SystemVerilog file. \
+           Use $(b,-s) to select scopes. Numeric inputs are signed 64-bit \
+           words and money is expressed in cents.")
+
+let systemverilog_t =
+  let open Cmdliner in
+  let run emit options includes stdlib output scopes =
+    if emit then (
+      Commands.systemverilog options includes stdlib output scopes;
+      `Ok ())
+    else `Error (true, "--systemverilog is required")
+  in
+  Cmd.v Cli.info
+    Term.(
+      ret
+        (const run
+        $ systemverilog_flag
+        $ Commands.global_options
+        $ Cli.Flags.include_dirs
+        $ Cli.Flags.stdlib_dir
+        $ Cli.Flags.output
+        $ Cli.Flags.ex_scopes))
+
 let catala_t extra_commands =
   let open Cmdliner in
   let default =
-    Term.(const raise_help $ main_name $ choice_names $ Cli.Flags.Global.flags)
+    Term.(
+      const (fun name commands _ _ -> raise_help name commands)
+      $ main_name
+      $ choice_names
+      $ Cli.Flags.Global.flags
+      $ systemverilog_flag)
   in
   Cmd.group ~default Cli.info (Commands.commands @ extra_commands)
 
@@ -1497,7 +1545,16 @@ let main () =
   let open Cmdliner in
   if Cli.autocomplete_mode then
     exit (Cmd.eval (Cmd.group Cli.info Commands.commands));
-  let command = catala_t plugins in
+  let command =
+    (* Cmdliner dispatches named commands when the first argument is positional.
+       Give the top-level flag its own term with the existing input-file parser. *)
+    if
+      Array.length argv > 1
+      && String.starts_with ~prefix:"-" argv.(1)
+      && fst (Cmd.eval_peek_opts ~argv systemverilog_flag) = Some true
+    then systemverilog_t
+    else catala_t plugins
+  in
   let[@inline] exit_with_error excode fcontent =
     let bt = Printexc.get_raw_backtrace () in
     Message.Content.emit (fcontent ()) Error;
