@@ -15,12 +15,21 @@
    License for the specific language governing permissions and limitations under
    the License. *)
 
+open Catala_utils
 open Shared_ast
 
 type program
 
 val validate : ?scopes:ScopeName.t list -> typed Ast.program -> program
-(** Checks and elaborates the bounded, pure fragment to a combinational design.
-    When [scopes] is omitted, every local scope is emitted. *)
+(** Elaborates the bounded, pure fragment and its verification conditions. When
+    [scopes] is omitted, every local scope is emitted. *)
 
 val format : Format.formatter -> program -> unit
+
+val write :
+  source_file:File.t Global.input_src ->
+  output_file:File.t option ->
+  program ->
+  unit
+(** Writes the SystemVerilog output and its SymbiYosys configuration. An
+    explicit stdout destination emits only the SystemVerilog. *)
