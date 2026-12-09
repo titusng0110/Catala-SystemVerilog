@@ -1116,10 +1116,13 @@ and apply circuit ctx pos f args =
     in
     apply_intrinsic circuit pos intrinsic args
 
-let rec contains_layout kind = function
+let rec contains_layout kind layout =
+  kind layout
+  ||
+  match layout with
   | Product fields | Sum fields -> List.exists (contains_layout kind) fields
   | Array (_, payload) | Default payload -> contains_layout kind payload
-  | leaf -> kind leaf
+  | _ -> false
 
 let is_decimal = function Rational _ -> true | _ -> false
 let is_calendar = function Date | Duration -> true | _ -> false
@@ -1127,10 +1130,10 @@ let needs_input_check = function Date | Rational _ -> true | _ -> false
 
 (* Only present defaults and selected enum slots can contribute a boundary
    error. The other payload bits are immaterial. *)
-let rec map_boundary circuit pos kind f v =
+let rec map_boundary ?(check_tags = false) circuit pos kind f v =
   if not (contains_layout kind v.layout) then v
   else
-    let map = map_boundary circuit pos kind f in
+    let map = map_boundary ~check_tags circuit pos kind f in
     let payload layout data = map { layout; data; fatal = zero } in
     let fields layouts = List.map2 payload layouts (split pos layouts v.data) in
     let gate test error = if error = zero then zero else mux test error zero in
@@ -1155,6 +1158,15 @@ let rec map_boundary circuit pos kind f v =
               in
               gate test field.fatal)
             fields
+        in
+        let errors =
+          if
+            check_tags && Z.numbits (Z.of_int (List.length layouts)) <= tag.bits
+          then
+            Printf.sprintf "(%s >= %s)" (show tag)
+              (literal tag.bits (Z.of_int (List.length layouts)))
+            :: errors
+          else errors
         in
         let layout = Sum (List.map (fun field -> field.layout) fields) in
         let data =
@@ -1219,6 +1231,19 @@ let narrow_decimal_output circuit pos v =
 
 type port = { label : string; bits : int; port_layout : layout }
 
+type proof_check = {
+  label : string;
+  line : int;
+  assumption : bool;
+  predicate : value;
+}
+
+type proof = {
+  invalid_inputs : string;
+  checks : proof_check list;
+  circuit : circuit;
+}
+
 type scope_module = {
   name : string;
   inputs : port list;
@@ -1227,6 +1252,7 @@ type scope_module = {
   wires : (signal * string) list;
   gcd_widths : int list;
   uses_calendar : bool;
+  proof : proof;
 }
 
 type program = scope_module list
@@ -1240,6 +1266,343 @@ let unique_name used prefix name =
   let name = choose 0 in
   used := String.Set.add name !used;
   name
+
+let compile_scope_body circuit ctx scope env input =
+  (* Keep the opened bindings for the proof obligations, which refer to the
+     same variables as the circuit environment. *)
+  let input_var, body = Bindlib.unbind scope.scope_body_expr in
+  let rec compile_body env bindings = function
+    | Last result -> compile circuit ctx env result, env, List.rev bindings
+    | Cons (binding, next) ->
+      let var, body = Bindlib.unbind next in
+      let compiled = compile_binding circuit ctx env binding.scope_let_expr in
+      let result, env, bindings =
+        compile_body
+          (Var.Map.add var compiled env)
+          ((var, binding) :: bindings)
+          body
+      in
+      let result =
+        match compiled with
+        | Value v -> strict circuit [v] result
+        | Function _ | Intrinsic _ -> result
+      in
+      result, env, bindings
+  in
+  let result, env, bindings =
+    compile_body (Var.Map.add input_var (Value input) env) [] body
+  in
+  strict circuit [input] result, env, bindings
+
+(* Adapted from compiler/verification/conditions.ml.
+   Copyright (C) 2022 Inria, contributors Denis Merigoux, Alain Delaët,
+   and Aymeric Fromherz. *)
+module Proof = struct
+  open Ast
+
+  type vc_return = typed expr
+
+  let conjunction (args : vc_return list) (mark : typed mark) : vc_return =
+    let acc, list =
+      match args with hd :: tl -> hd, tl | [] -> (ELit (LBool true), mark), []
+    in
+    List.fold_left
+      (fun acc arg ->
+        ( EAppOp
+            {
+              op = And, Expr.mark_pos mark;
+              tys = [TLit TBool, Expr.pos acc; TLit TBool, Expr.pos arg];
+              args = [arg; acc];
+            },
+          mark ))
+      acc list
+
+  let negation (arg : vc_return) (mark : typed mark) : vc_return =
+    ( EAppOp
+        {
+          op = Not, Expr.mark_pos mark;
+          tys = [TLit TBool, Expr.pos arg];
+          args = [arg];
+        },
+      mark )
+
+  let disjunction (args : vc_return list) (mark : typed mark) : vc_return =
+    let acc, list =
+      match args with
+      | hd :: tl -> hd, tl
+      | [] -> (ELit (LBool false), mark), []
+    in
+    List.fold_left
+      (fun (acc : vc_return) arg ->
+        ( EAppOp
+            {
+              op = Or, Expr.mark_pos mark;
+              tys = [TLit TBool, Expr.pos acc; TLit TBool, Expr.pos arg];
+              args = [arg; acc];
+            },
+          mark ))
+      acc list
+
+  (** [half_product [a1,...,an] [b1,...,bm] returns
+       [(a1,b1),...(a1,bn),...(an,b1),...(an,bm)]] *)
+  let half_product (l1 : 'a list) (l2 : 'b list) : ('a * 'b) list =
+    l1
+    |> List.mapi (fun i ei ->
+        List.filteri (fun j _ -> i < j) l2 |> List.map (fun ej -> ei, ej))
+    |> List.concat
+
+  (** This code skims through the topmost layers of the terms like this:
+      [log (error_on_empty < reentrant_variable () | true :- e1 >)] for scope
+      variables, or [fun () -> e1] for subscope variables. But what we really
+      want to analyze is only [e1], so we match this outermost structure
+      explicitely and have a clean verification condition generator that only
+      runs on [e1] *)
+  let ignore_outer_reentrant_default ~input_vars (e : typed expr) : typed expr =
+    match Mark.remove e with
+    | EErrorOnEmpty
+        ( EDefault
+            {
+              excepts =
+                [(EApp { f = EVar x, _; args = [(ELit LUnit, _)]; _ }, _)];
+              just = ELit (LBool true), _;
+              cons;
+            },
+          _ )
+      when List.exists (fun x' -> Var.equal x x') input_vars ->
+      (* scope variables*)
+      cons
+    | EAbs { binder; pos = _; tys = [(TLit TUnit, _)] } ->
+      (* context sub-scope variables *)
+      let _, body = Bindlib.unmbind binder in
+      body
+    | EAbs { binder; _ } -> (
+      (* context scope variables *)
+      let _, body = Bindlib.unmbind binder in
+      match Mark.remove body with
+      | EErrorOnEmpty e -> e
+      | _ ->
+        Message.error ~pos:(Expr.pos e)
+          "Internal error: this expression does not have the structure \
+           expected by the VC generator:\n\
+           %a"
+          (Print.expr ()) e)
+    | EErrorOnEmpty d ->
+      d (* input subscope variables and non-input scope variable *)
+    | _ -> e
+
+  let scope_assertion ~input_vars expr =
+    let e = Expr.unbox (Expr.remove_tags expr) in
+    match Mark.remove e with
+    | EAssert e -> ignore_outer_reentrant_default ~input_vars e
+    | _ ->
+      Message.error ~pos:(Expr.pos e)
+        "Internal error: this assertion does not have the structure expected \
+         by the VC generator:\n\
+         %a"
+        (Print.expr ()) e
+
+  let scope_definition ~input_vars expr =
+    ignore_outer_reentrant_default ~input_vars
+      (Expr.unbox (Expr.remove_tags expr))
+
+  (** {1 Verification conditions generator}*)
+
+  (** [must_not_return_empty e] returns the dcalc boolean expression [b] such
+      that if [b] is true, then [e] will never return an empty error. It also
+      returns a map of all the types of locally free variables inside the
+      expression. *)
+  let rec must_not_return_empty (e : typed expr) : vc_return =
+    match Mark.remove e with
+    | EAbs { binder; _ } ->
+      (* Hot take: for a function never to return an empty error when called, it
+         has to do so whatever its input. So we universally quantify over the
+         variable of the function when inspecting the body, resulting in simply
+         traversing through in the code here. *)
+      let _vars, body = Bindlib.unmbind binder in
+      must_not_return_empty body
+    | EDefault { excepts; just; cons } ->
+      (* <e1 ... en | ejust :- econs > never returns empty if and only if: - first
+         we look if e1 .. en ejust can return empty; - if no, we check that if
+         ejust is true, whether econs can return empty. *)
+      disjunction
+        (List.map must_not_return_empty excepts
+        @ [
+            conjunction
+              [
+                must_not_return_empty just;
+                (let vc_just_expr = must_not_return_empty cons in
+                 ( EIfThenElse
+                     {
+                       cond = just;
+                       (* Comment from Alain: the justification is not checked for
+                          holding an default term. In such cases, we need to
+                          encode the logic of the default terms within the
+                          generation of the verification condition
+                          (Z3encoding.translate_expr). Answer from Denis:
+                          Normally, there is a structural invariant from the
+                          surface language to intermediate representation
+                          translation preventing any default terms to appear in
+                          justifications.*)
+                       etrue = vc_just_expr;
+                       efalse = ELit (LBool false), Mark.get e;
+                     },
+                   Mark.get e ));
+              ]
+              (Mark.get e);
+          ])
+        (Mark.get e)
+    | EEmpty -> Mark.copy e (ELit (LBool false))
+    | EVar _
+    (* Per default calculus semantics, you cannot call a function with an argument
+       that evaluates to the empty error. Thus, all variable evaluate to
+       non-empty-error terms. *)
+    | ELit _ ->
+      Mark.copy e (ELit (LBool true))
+    | EApp { f; args; _ } ->
+      (* Invariant: For the [EApp] case, we assume here that function calls never
+         return empty error, which implies all functions have been checked never
+         to return empty errors. *)
+      conjunction
+        (must_not_return_empty f
+        :: List.flatten
+             (List.map
+                (fun arg ->
+                  match Mark.remove arg with
+                  | EStruct { fields; _ } ->
+                    List.map
+                      (fun field ->
+                        match Mark.remove field with
+                        | EAbs { binder; pos = _; tys = [(TLit TUnit, _)] } -> (
+                          (* Invariant: when calling a function with a thunked
+                             emptyerror, this means we're in a direct scope call
+                             with a context argument. In that case, we don't apply
+                             the standard [EAbs] rule and suppose, in coherence
+                             with the [EApp] invariant, that the subscope will
+                             never return empty error so the thunked emptyerror
+                             can be ignored *)
+                          let _vars, body = Bindlib.unmbind binder in
+                          match Mark.remove body with
+                          | EEmpty -> Mark.copy field (ELit (LBool true))
+                          | _ ->
+                            (* same as basic [EAbs case]*)
+                            must_not_return_empty field)
+                        | EEmpty -> Mark.copy field (ELit (LBool true))
+                        | EPureDefault _ -> Mark.copy field (ELit (LBool false))
+                        | _ -> must_not_return_empty field)
+                      (StructField.Map.values fields)
+                  | _ -> [must_not_return_empty arg])
+                args))
+        (Mark.get e)
+    | _ ->
+      conjunction
+        (Expr.shallow_fold (fun e acc -> must_not_return_empty e :: acc) e [])
+        (Mark.get e)
+
+  (** [must_not_return_conflict e] returns the dcalc boolean expression [b] such
+      that if [b] is true, then [e] will never return a conflict error. It also
+      returns a map of all the types of locally free variables inside the
+      expression. *)
+  let rec must_not_return_conflict (e : typed expr) : vc_return =
+    (* See the code of [must_not_return_empty] for a list of
+       invariants on which this function relies on. *)
+    match Mark.remove e with
+    | EAbs { binder; _ } ->
+      let _vars, body = Bindlib.unmbind binder in
+      must_not_return_conflict body
+    | EVar _ | ELit _ -> Mark.copy e (ELit (LBool true))
+    | EDefault { excepts; just; cons } ->
+      (* <e1 ... en | ejust :- econs > never returns conflict if and only if: -
+         neither e1 nor ... nor en nor ejust nor econs return conflict - there is
+         no two differents ei ej that are not empty. *)
+      let quadratic =
+        negation
+          (disjunction
+             (List.map
+                (fun (e1, e2) ->
+                  conjunction
+                    [must_not_return_empty e1; must_not_return_empty e2]
+                    (Mark.get e))
+                (half_product excepts excepts))
+             (Mark.get e))
+          (Mark.get e)
+      in
+      let others =
+        List.map must_not_return_conflict (just :: cons :: excepts)
+      in
+      let out = conjunction (quadratic :: others) (Mark.get e) in
+      out
+    | _ ->
+      conjunction
+        (Expr.shallow_fold
+           (fun e acc -> must_not_return_conflict e :: acc)
+           e [])
+        (Mark.get e)
+end
+
+let compile_proof circuit ctx name env bindings inputs (input : value) =
+  let pos = Mark.get (ScopeName.get_info name) in
+  let check_tags port =
+    let v =
+      {
+        layout = port.port_layout;
+        data = signal port.label port.bits;
+        fatal = zero;
+      }
+    in
+    let is_sum = function Sum _ -> true | _ -> false in
+    (map_boundary ~check_tags:true circuit pos is_sum Fun.id v).fatal
+  in
+  let invalid_inputs = or_ (input.fatal :: List.map check_tags inputs) in
+  let _, assertions, definitions =
+    List.fold_left
+      (fun (input_vars, assertions, definitions) (var, binding) ->
+        let expr = binding.scope_let_expr in
+        match binding.scope_let_kind with
+        | DestructuringInputStruct -> var :: input_vars, assertions, definitions
+        | Assertion ->
+          let assertion = Proof.scope_assertion ~input_vars expr in
+          input_vars, assertion :: assertions, definitions
+        | ScopeVarDefinition ->
+          let definition = Proof.scope_definition ~input_vars expr in
+          let binding = var, binding.scope_let_pos, definition in
+          input_vars, assertions, binding :: definitions
+        | CallingSubScope | DestructuringSubScopeResults ->
+          input_vars, assertions, definitions)
+      ([], [], []) bindings
+  in
+  let check ~assumption ~label ~pos expr =
+    let predicate = compile circuit ctx env expr in
+    if predicate.layout <> Bit then
+      reject ~pos "expected a Boolean verification condition";
+    { label; line = Pos.get_start_line pos; assumption; predicate }
+  in
+  let assumptions =
+    List.mapi
+      (fun i expr ->
+        check ~assumption:true
+          ~label:(Printf.sprintf "assumption_%d" (i + 1))
+          ~pos:(Expr.pos expr) expr)
+      (List.rev assertions)
+  in
+  let used = ref String.Set.empty in
+  let obligations =
+    List.concat_map
+      (fun (var, pos, definition) ->
+        let obligation prefix guard =
+          let label = unique_name used prefix (Bindlib.name_of var) in
+          check ~assumption:false ~label ~pos
+            (Mark.copy definition (Mark.remove guard))
+        in
+        let no_empty =
+          obligation "no_empty_" (Proof.must_not_return_empty definition)
+        in
+        let no_overlap =
+          obligation "no_overlap_" (Proof.must_not_return_conflict definition)
+        in
+        [no_empty; no_overlap])
+      (List.rev definitions)
+  in
+  { invalid_inputs; checks = assumptions @ obligations; circuit }
 
 let compile_scope ctx items name scope =
   let pos = Mark.get (ScopeName.get_info name) in
@@ -1293,10 +1656,8 @@ let compile_scope ctx items name scope =
       (Product (List.map (fun v -> v.layout) input_values))
       input_values
   in
-  let body = bind_function ctx env (Expr.unbox (Scope.to_expr ctx scope)) in
-  let result =
-    strict circuit top_values (apply circuit ctx pos body [Value input])
-  in
+  let result, env, bindings = compile_scope_body circuit ctx scope env input in
+  let result = strict circuit top_values result in
   let outputs, output_errors =
     match result.layout with
     | Product layouts ->
@@ -1319,12 +1680,22 @@ let compile_scope ctx items name scope =
     | _ -> reject ~pos "a scope must return an output record"
   in
   let result = with_fatal circuit output_errors result in
+  let proof_circuit =
+    {
+      wires = [];
+      next_wire = circuit.next_wire;
+      gcd_widths = [];
+      uses_calendar = false;
+    }
+  in
+  let proof = compile_proof proof_circuit ctx name env bindings inputs input in
   ( inputs,
     outputs,
     result.fatal,
     List.rev circuit.wires,
     circuit.gcd_widths,
-    circuit.uses_calendar )
+    circuit.uses_calendar,
+    proof )
 
 (* Elaborate and check the complete design before opening the output file.
    The formatter only prints the validated ports and combinational netlist. *)
@@ -1340,12 +1711,21 @@ let validate ?(scopes = []) (prg : typed Ast.program) =
     List.filter_map
       (function
         | _, ScopeDef (name, scope) when selected name ->
-          let inputs, outputs, fatal, wires, gcd_widths, uses_calendar =
+          let inputs, outputs, fatal, wires, gcd_widths, uses_calendar, proof =
             compile_scope prg.decl_ctx items name scope
           in
           let name = unique_name module_names "catala_" (ScopeName.base name) in
           Some
-            { name; inputs; outputs; fatal; wires; gcd_widths; uses_calendar }
+            {
+              name;
+              inputs;
+              outputs;
+              fatal;
+              wires;
+              gcd_widths;
+              uses_calendar;
+              proof;
+            }
         | _ -> None)
       items
   in
@@ -1382,6 +1762,39 @@ let format_gcd ppf bits =
   endfunction
 |}
     (bits - 1) bits (bits - 1) (bits - 1) (bits - 1) (2 * bits) bits
+
+let format_wires ppf wires =
+  List.iter
+    (fun ((net : signal), rhs) ->
+      Format.fprintf ppf "  %s;\n  assign %s = %s;\n"
+        (declaration net.bits net.name)
+        net.name rhs)
+    wires
+
+let format_formal ppf m =
+  let open Format in
+  let proof = m.proof in
+  fprintf ppf "`ifdef FORMAL\n";
+  List.iter (format_gcd ppf)
+    (List.filter
+       (fun bits -> not (List.mem bits m.gcd_widths))
+       proof.circuit.gcd_widths);
+  if proof.circuit.uses_calendar && not m.uses_calendar then
+    Systemverilog_calendar.format ppf;
+  format_wires ppf (List.rev proof.circuit.wires);
+  fprintf ppf "  always @* begin\n    valid_input_encoding: assume (!(%s));\n"
+    proof.invalid_inputs;
+  List.iter
+    (fun check ->
+      let value = show check.predicate.data in
+      let error = check.predicate.fatal in
+      fprintf ppf "    // Catala source line %d\n" check.line;
+      fprintf ppf "    defined_%s: assert (!(%s));\n" check.label error;
+      (* Leave evaluation errors visible to the definedness check. *)
+      let keyword = if check.assumption then "assume" else "assert" in
+      fprintf ppf "    %s: %s (%s || %s);\n" check.label keyword error value)
+    proof.checks;
+  fprintf ppf "  end\n`endif\n"
 
 let format ppf (modules : program) =
   let open Format in
@@ -1431,7 +1844,7 @@ typedef struct packed {
 |};
   List.iter
     (fun (m : scope_module) ->
-      let port direction { label; bits; port_layout } =
+      let port direction ({ label; bits; port_layout } : port) =
         let typ =
           match port_layout with
           | Rational _ -> "catala_dec_t " ^ label
@@ -1451,15 +1864,72 @@ typedef struct packed {
         (String.concat ",\n  " ports);
       List.iter (format_gcd ppf) m.gcd_widths;
       if m.uses_calendar then Systemverilog_calendar.format ppf;
+      format_wires ppf m.wires;
       List.iter
-        (fun ((net : signal), rhs) ->
-          fprintf ppf "  %s;\n  assign %s = %s;\n"
-            (declaration net.bits net.name)
-            net.name rhs)
-        m.wires;
-      List.iter
-        (fun (port, data) ->
+        (fun ((port : port), data) ->
           fprintf ppf "  assign %s = %s;\n" port.label (show data))
         m.outputs;
-      fprintf ppf "  assign fatal = %s;\nendmodule\n" m.fatal)
+      fprintf ppf "  assign fatal = %s;\n" m.fatal;
+      format_formal ppf m;
+      fprintf ppf "endmodule\n")
     modules
+
+let format_sby ~filename ppf (modules : program) =
+  let open Format in
+  let path =
+    if Filename.is_relative filename then
+      Filename.concat (Sys.getcwd ()) filename
+    else filename
+  in
+  (* SymbiYosys splits the [files] section on whitespace. For paths with
+     spaces, let Yosys read the quoted path directly. *)
+  let copy_source =
+    not
+      (String.exists
+         (function
+           | ' ' | '\t' | '\r' | '\n' | '\011' | '\012' -> true | _ -> false)
+         path)
+  in
+  if
+    (not copy_source)
+    && String.exists (function '"' | '\r' | '\n' -> true | _ -> false) path
+  then
+    Message.error "SystemVerilog: cannot quote output path %s in SymbiYosys"
+      filename;
+  let multiple = List.length modules > 1 in
+  if multiple then begin
+    fprintf ppf "[tasks]\n";
+    List.iter (fun m -> fprintf ppf "%s\n" m.name) modules;
+    fprintf ppf "\n"
+  end;
+  fprintf ppf
+    "[options]\nmode prove\ndepth 1\n\n[engines]\nsmtbmc bitwuzla\n\n[script]\n";
+  if copy_source then fprintf ppf "read -formal -sv catala.sv\n"
+  else fprintf ppf "read -formal -sv \"%s\"\n" path;
+  List.iter
+    (fun m ->
+      if multiple then fprintf ppf "%s: " m.name;
+      fprintf ppf "prep -top %s\n" m.name)
+    modules;
+  if copy_source then fprintf ppf "\n[files]\ncatala.sv %s\n" path
+
+let write ~source_file ~output_file design =
+  let output_file, with_output =
+    File.get_main_out_formatter ~source_file ~output_file ~ext:"sv" ()
+  in
+  let sby =
+    Option.map
+      (fun filename ->
+        if filename = File.(filename -.- "sby") then
+          Message.error "SystemVerilog: the circuit output cannot end in .sby";
+        Format.asprintf "%a" (format_sby ~filename) design)
+      output_file
+  in
+  Message.debug "Writing to %a" File.format
+    (Option.value ~default:"stdout" output_file);
+  with_output (fun ppf -> format ppf design);
+  Option.iter
+    (fun config ->
+      File.with_secondary_out_channel ~output_file ~ext:"sby" (fun _ ppf ->
+          Format.pp_print_string ppf config))
+    sby

@@ -438,8 +438,9 @@ module Commands = struct
     let scopes = List.map (get_scope_uid prg.decl_ctx) scopes in
     Message.debug "Checking SystemVerilog constraints and elaborating scopes...";
     let design = Dcalc.To_systemverilog.validate ~scopes prg in
-    get_output_format options output ~ext:"sv" (fun _ ppf ->
-        Dcalc.To_systemverilog.format ppf design)
+    Dcalc.To_systemverilog.write ~source_file:options.Global.input_src
+      ~output_file:(Option.map options.Global.path_rewrite output)
+      design
 
   let html options output print_only_law wrap_weaved_output =
     let prg = Passes.surface options in
@@ -1460,12 +1461,14 @@ let systemverilog_flag =
     & flag
     & info ["systemverilog"]
         ~doc:
-          "Compile the bounded fragment to a combinational SystemVerilog file. \
-           Use $(b,-s) to select scopes. Integer and money inputs are signed \
-           128-bit words, with money in cents. Decimal ports use a signed \
-           128-bit numerator and a positive 128-bit denominator. Dates use \
-           signed 64-bit Unix seconds at UTC midnight. Durations retain \
-           separate year, month, and day components.")
+          "Compile the bounded fragment to a combinational SystemVerilog file \
+           with formal checks and a companion $(b,.sby) file. Use $(b,-s) to \
+           select scopes. With $(b,-o -), write the SystemVerilog to stdout \
+           only. Integer and money inputs are signed 128-bit words, with money \
+           in cents. Decimal ports use a signed 128-bit numerator and a \
+           positive 128-bit denominator. Dates use signed 64-bit Unix seconds \
+           at UTC midnight. Durations retain separate year, month, and day \
+           components.")
 
 let systemverilog_t =
   let open Cmdliner in
