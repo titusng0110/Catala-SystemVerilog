@@ -576,6 +576,91 @@ let compare_duration circuit pos op a b =
   with_fatal circuit [fatal]
     (value circuit pos Bit zero (or_ [identical; comparison]))
 
+let compare_scalar circuit pos op a b =
+  let compare = compare_signed circuit pos op in
+  match merge pos a.layout b.layout with
+  | Signed _ | Date -> compare a.data b.data
+  | Duration -> compare_duration circuit pos op a.data b.data
+  | Rational _ ->
+    let a = as_ratio circuit pos a in
+    let b = as_ratio circuit pos b in
+    compare
+      (scale_num circuit pos a.num b.den)
+      (scale_num circuit pos b.num a.den)
+  | Bit | No_payload ->
+    value circuit pos Bit zero
+      (Printf.sprintf "(%s %s %s)" (show a.data) op (show b.data))
+  | _ -> reject ~pos "comparison requires scalar operands"
+
+let equal_values circuit ctx pos typ a b =
+  let yes = lazy (value circuit pos Bit zero "1'b1") in
+  let no = lazy (value circuit pos Bit zero zero) in
+  (* Compound equality stops at the first different field. In particular, a
+     duration comparison in a later field can fail even for two valid values. *)
+  let rec compare_all = function
+    | [] -> Lazy.force yes
+    | [result] -> result
+    | first :: rest ->
+      strict circuit [first]
+        (select circuit pos (show first.data) (compare_all rest) (Lazy.force no))
+  in
+  let tag layouts data =
+    slice data (fields_width pos layouts) (tag_width layouts)
+  in
+  let rec equal ((ty, _) as typ) a b =
+    match ty, a.layout, b.layout with
+    | TLit TUnit, _, _ -> Lazy.force yes
+    | _, No_payload, _ | _, _, No_payload ->
+      (* An unavailable payload belongs to a failed computation or an
+         uninhabited constructor slot. Its comparison is never observed. *)
+      Lazy.force no
+    | TTuple types, Product left, Product right ->
+      equal_fields types a left b right
+    | TStruct name, Product left, Product right ->
+      equal_fields (List.map snd (fields ctx name)) a left b right
+    | (TEnum _ | TOption _), Sum left, Sum right ->
+      let a_tag = tag left a.data in
+      let b_tag = tag right b.data in
+      let same_tag =
+        value circuit pos Bit zero
+          (Printf.sprintf "(%s == %s)" (show a_tag) (show b_tag))
+      in
+      let types = List.map snd (constructors ctx typ) in
+      if List.for_all (fun (ty, _) -> ty = TLit TUnit) types then same_tag
+      else
+        let comparisons =
+          List.mapi
+            (fun i ty ->
+              i, equal ty (project pos a left i) (project pos b right i))
+            types
+        in
+        let contents =
+          List.fold_right
+            (fun (i, result) otherwise ->
+              let test =
+                Printf.sprintf "(%s == %s)" (show a_tag)
+                  (literal a_tag.bits (Z.of_int i))
+              in
+              select circuit pos test result otherwise)
+            comparisons (Lazy.force no)
+        in
+        select circuit pos (show same_tag.data) contents (Lazy.force no)
+    | TArray ty, Array (n, _), Array (m, _) ->
+      if n <> m then Lazy.force no
+      else
+        compare_all
+          (List.map2 (equal ty) (array_elements ~pos a) (array_elements ~pos b))
+    | TLit (TBool | TInt | TMoney | TRat | TDate | TDuration), _, _ ->
+      compare_scalar circuit pos "==" a b
+    | _ -> reject ~pos "equality is not supported on type %a" Print.typ typ
+  and equal_fields types a left b right =
+    List.mapi
+      (fun i ty -> equal ty (project pos a left i) (project pos b right i))
+      types
+    |> compare_all
+  in
+  strict circuit [a; b] (equal typ a b)
+
 let calendar_date circuit rhs =
   circuit.uses_calendar <- true;
   let call = wire circuit (date_bits + 1) rhs in
@@ -759,28 +844,11 @@ let compile_primitive circuit pos (op : dcalc operator) args =
       let factor = hundred () in
       integer
         (scale_num circuit pos (rounded { num = v.data; den = factor }) factor)
-    | (Eq | Lt | Lte | Gt | Gte), [a; b] ->
+    | (Lt | Lte | Gt | Gte), [a; b] ->
       let symbol =
-        match op with
-        | Eq -> "=="
-        | Lt -> "<"
-        | Lte -> "<="
-        | Gt -> ">"
-        | _ -> ">="
+        match op with Lt -> "<" | Lte -> "<=" | Gt -> ">" | _ -> ">="
       in
-      let compare = compare_signed circuit pos symbol in
-      begin match merge pos a.layout b.layout with
-      | Signed _ | Date -> compare a.data b.data
-      | Duration -> compare_duration circuit pos symbol a.data b.data
-      | Rational _ ->
-        let a = ratio a in
-        let b = ratio b in
-        compare
-          (scale_num circuit pos a.num b.den)
-          (scale_num circuit pos b.num a.den)
-      | Bit | No_payload -> binary symbol a b
-      | _ -> reject ~pos "comparison requires scalar operands"
-      end
+      compare_scalar circuit pos symbol a b
     | _ ->
       reject ~pos "operator %s has no exact lowering in the supported fragment"
         (Operator.name op)
@@ -992,6 +1060,10 @@ let rec compile circuit ctx env (e : expr) =
     strict circuit [v] result
   | EAppOp { op = Filter, _; _ } ->
     reject ~pos "filter produces an array whose length is not statically known"
+  | EAppOp { op = Eq, _; args = [a; b]; _ } ->
+    let left = lower a in
+    let right = lower b in
+    equal_values circuit ctx pos (Expr.ty a) left right
   | EAppOp { op = op, _; args; _ } ->
     compile_primitive circuit pos op (List.map lower args)
   | EAssert pred ->
